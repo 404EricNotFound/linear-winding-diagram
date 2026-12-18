@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Linear Winding Diagram - Motor-CAD Style</title>
+  <style>
+    :root { --ink:#172033; --panel:#eef2f7; --line:#cbd5e1; --accent:#2563eb; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:Segoe UI,Arial,sans-serif; color:var(--ink); background:#dde4ed; }
+    .toolbar {
+      min-height:82px; display:flex; align-items:flex-end; gap:8px; flex-wrap:wrap;
+      padding:8px 10px; background:#fff; border-bottom:1px solid #cbd5e1;
+      position:sticky; top:0; z-index:20;
+    }
+    .control { display:flex; flex-direction:column; gap:3px; font-size:11px; font-weight:700; }
+    .control input,.control select,.control button {
+      height:32px; border:1px solid #b8c2d1; border-radius:5px; background:#fff;
+      padding:4px 7px; font-size:12px;
+    }
+    .control input[type=range] { width:110px; }
+    .control button { cursor:pointer; background:#f8fafc; font-weight:700; }
+    .control button:hover { background:#e8efff; border-color:#93b4ff; }
+    .info {
+      display:flex; gap:14px; align-items:center; height:46px; padding:0 12px;
+      background:#f8fafc; border-bottom:1px solid #dbe3ee; font-size:12px;
+    }
+    .info b { color:#1d4ed8; margin-left:4px; }
+    #warning { color:#9a3412; background:#fff7ed; border:1px solid #fdba74;
+      border-radius:5px; padding:5px 8px; margin-left:auto; display:none; }
+    #canvasWrap {
+      height:calc(100vh - 128px); min-height:520px; overflow:hidden;
+      background:#fff; border:1px solid #d8e0ea; margin:8px;
+      box-shadow:0 2px 10px rgba(15,23,42,.08);
+    }
+    #windingSvg { width:100%; height:100%; display:block; cursor:grab; background:#fff; }
+    #windingSvg.dragging { cursor:grabbing; }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <label class="control">Cave Z
+      <input id="slots" type="number" min="6" max="144" value="48">
+    </label>
+    <label class="control">Poli 2p
+      <input id="poles" type="number" min="2" max="24" step="2" value="8">
+    </label>
+    <label class="control">Fasi
+      <select id="phases"><option value="3">3 - Trifase</option><option value="1">1 - Monofase</option></select>
+    </label>
+    <label class="control">Strati
+      <select id="layers"><option value="2">Doppio Strato</option><option value="1">Singolo Strato</option></select>
+    </label>
+    <label class="control">Passo y
+      <input id="pitch" type="number" min="1" max="143" value="5">
+    </label>
+    <label class="control">Vie parallele a
+      <select id="parallel"></select>
+    </label>
+    <label class="control">Collegamento
+      <select id="connection"><option value="Y">Stella (Y)</option><option value="D">Triangolo (Δ)</option></select>
+    </label>
+    <label class="control">Zoom
+      <input id="zoom" type="range" min="100" max="300" value="100">
+    </label>
+    <label class="control">&nbsp;
+      <button id="resetBtn" type="button">Adatta</button>
+    </label>
+    <label class="control">&nbsp;
+      <button id="svgBtn" type="button">Esporta SVG</button>
+    </label>
+    <label class="control">&nbsp;
+      <button id="pngBtn" type="button">Esporta PNG</button>
+    </label>
+    <label class="control">&nbsp;
+      <button id="csvBtn" type="button">Esporta CSV</button>
+    </label>
+  </div>
+
+  <div class="info" id="info">
+    <span>q = <b id="qValue">2.000</b></span>
+    <span>τp = <b id="tpValue">6.000</b></span>
+    <span>y = <b id="yValue">5</b></span>
+    <span>kp = <b id="kpValue">0.000</b></span>
+    <span>kd = <b id="kdValue">0.000</b></span>
+    <span>kw = <b id="kwValue">0.000</b></span>
+    <span id="warning"></span>
+  </div>
+
+  <div id="canvasWrap">
+    <svg id="windingSvg" xmlns="http://www.w3.org/2000/svg"
+         role="img" aria-label="Schema lineare sviluppato dell'avvolgimento"></svg>
+  </div>
+
+  <script>
+    const NS = "http://www.w3.org/2000/svg";
+    const colors = {
+      U: ["#DC2626", "#DB2777", "#F472B6", "#FDA4AF"],
+      V: ["#15803D", "#22C55E", "#4ADE80", "#86EFAC"],
+      W: ["#1D4ED8", "#0369A1", "#0EA5E9", "#22D3EE"]
+    };
+    const state = { baseWidth: 980, baseHeight: 670, zoom: 1, panX: 0, panY: 0 };
+
+    function el(tag, attrs = {}, text = "") {
+      const node = document.createElementNS(NS, tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      if (text) node.textContent = text;
+      return node;
+    }
+
+    function append(parent, tag, attrs, text) {
+      const node = el(tag, attrs, text);
+      parent.appendChild(node);
+      return node;
+    }
+
+    function readInputs() {
+      const Z = Math.max(6, Math.min(144, parseInt(document.getElementById("slots").value) || 48));
+      const P = Math.max(2, Math.min(24, parseInt(document.getElementById("poles").value) || 8));
+      const m = parseInt(document.getElementById("phases").value);
+      const layers = parseInt(document.getElementById("layers").value);
+      const pitch = Math.max(1, Math.min(Z - 1, parseInt(document.getElementById("pitch").value) || 1));
+      const parallelPaths = parseInt(document.getElementById("parallel").value) || 1;
+      const connection = document.getElementById("connection").value;
+      return { Z, P, m, layers, pitch, parallelPaths, connection };
+    }
+
+    function divisors(n) {
+      const values = [];
+      for (let i = 1; i <= n; i++) if (n % i === 0) values.push(i);
+      return values;
+    }
+
+    function updateParallelOptions(preferred) {
+      const P = parseInt(document.getElementById("poles").value) || 8;
+      const select = document.getElementById("parallel");
+      const old = preferred || parseInt(select.value);
+      select.innerHTML = "";
+      divisors(P).forEach(v => {
+        const option = document.createElement("option");
+        option.value = v;
+        option.textContent = v;
+        select.appendChild(option);
+      });
+      select.value = divisors(P).includes(old) ? old : (divisors(P).includes(2) ? 2 : 1);
+    }
+
+    function generateWinding(Z, P, m, layers, pitch, parallelPaths) {
+      const slotAngle = (P * 360.0) / Z;
+      const zones = [
+        [0,60,"U",1], [60,120,"W",-1], [120,180,"V",1],
+        [180,240,"U",-1], [240,300,"W",1], [300,360,"V",-1]
+      ];
+      const slotTop = [];
+      for (let s = 0; s < Z; s++) {
+        const ang = (s * slotAngle) % 360;
+        let found = null;
+        for (const [a0,a1,ph,sgn] of zones) if (ang >= a0 && ang < a1) { found = {phase:ph, polarity:sgn}; break; }
+        slotTop.push(found || {phase:"U", polarity:1});
+      }
+
+      const phases = m === 3 ? ["U","V","W"] : ["U"];
+      const phaseGroups = Object.fromEntries(phases.map(ph => [ph, []]));
+      const visited = Array(Z).fill(false);
+      const rawBlocks = [];
+      for (let s = 0; s < Z; s++) {
+        if (visited[s]) continue;
+        const phInfo = slotTop[s];
+        const block = [];
+        if (s === 0) {
+          let prev = Z - 1;
+          while (prev > 0 &&
+                 slotTop[prev].phase === phInfo.phase &&
+                 slotTop[prev].polarity === phInfo.polarity) {
+            block.unshift(prev); visited[prev] = true; prev--;
+          }
+        }
+        let curr = s;
+        while (curr < Z && !visited[curr] &&
+               slotTop[curr].phase === phInfo.phase &&
+               slotTop[curr].polarity === phInfo.polarity) {
+          block.push(curr); visited[curr] = true; curr++;
+        }
+        rawBlocks.push({phase:phInfo.phase, polarity:phInfo.polarity, slots:block});
+      }
+      for (const block of rawBlocks) {
+        if (phaseGroups[block.phase]) phaseGroups[block.phase].push(block);
+      }
+
+      const coils = [], jumpers = [], terminals = [], slotTable = [];
+      const letters = "abcdefghijkl";
+      for (const ph of phases) {
+        const groups = phaseGroups[ph];
+        const groupsPerBranch = Math.max(1, Math.floor(groups.length / parallelPaths));
+        for (let b = 0; b < parallelPaths; b++) {
+          const sub = groups.slice(b * groupsPerBranch, (b + 1) * groupsPerBranch);
+          const endpoints = [];
+          sub.forEach((group, localIdx) => {
+            const globalIdx = b * groupsPerBranch + localIdx;
+            const ordered = group.polarity === 1 ? group.slots : [...group.slots].reverse();
+            ordered.forEach(s => coils.push({
+              phase:ph, groupIdx:globalIdx, branchIdx:b, topSlot:s,
+              botSlot:(s + pitch) % Z, polarity:group.polarity
+            }));
+            let inSlot, inLayer, outSlot, outLayer;
+            if (group.polarity === 1) {
+              for (let k = 0; k < ordered.length - 1; k++) {
+                jumpers.push({phase:ph, branchIdx:b, kind:"intra",
+                  fromSlot:(ordered[k] + pitch) % Z, fromLayer:"bot",
+                  toSlot:ordered[k+1], toLayer:"top"});
+              }
+              inSlot = ordered[0]; inLayer = "top";
+              outSlot = (ordered[ordered.length-1] + pitch) % Z; outLayer = "bot";
+            } else {
+              for (let k = 0; k < ordered.length - 1; k++) {
+                jumpers.push({phase:ph, branchIdx:b, kind:"intra",
+                  fromSlot:ordered[k], fromLayer:"top",
+                  toSlot:(ordered[k+1] + pitch) % Z, toLayer:"bot"});
+              }
+              inSlot = (ordered[0] + pitch) % Z; inLayer = "bot";
+              outSlot = ordered[ordered.length-1]; outLayer = "top";
+            }
+            endpoints.push({inSlot,inLayer,outSlot,outLayer});
+          });
+          for (let j = 0; j < endpoints.length - 1; j++) {
+            jumpers.push({phase:ph, branchIdx:b, kind:"inter",
+              fromSlot:endpoints[j].outSlot, fromLayer:endpoints[j].outLayer,
+              toSlot:endpoints[j+1].inSlot, toLayer:endpoints[j+1].inLayer});
+          }
+          if (endpoints.length) {
+            const first = endpoints[0], last = endpoints[endpoints.length-1];
+            const c = letters[b];
+            terminals.push({phase:ph,branchIdx:b,kind:"in",label:`${ph}1-${c}`,
+              slot:first.inSlot,layer:first.inLayer});
+            terminals.push({phase:ph,branchIdx:b,kind:"out",label:`${ph}2-${c}`,
+              slot:last.outSlot,layer:last.outLayer});
+          }
+        }
+      }
+
+      for (let s = 0; s < Z; s++) {
+        const top = slotTop[s];
+        const bot = slotTop[(s - pitch + Z) % Z];
+        slotTable.push({slot:s+1, topPhase:top.phase, topPolarity:top.polarity,
+          botPhase:bot.phase, botPolarity:-bot.polarity,
+          branch:0, pole:Math.floor(s/(Z/P))+1});
+      }
+
+      const tp = Z / P;
+      const q = Z / (P * m);
+      const kp = Math.sin((pitch / tp) * Math.PI / 2);
+      let kd = 1;
+      if (m === 3 && q > 0) {
+        const alpha = (P * 360 / Z) * Math.PI / 180;
+        kd = Math.sin(q * alpha / 2) / (q * Math.sin(alpha / 2));
+      }
+      return {Z,P,m,layers,pitch,parallelPaths,slotTop,coils,jumpers,terminals,slotTable,tp,q,kp,kd,kw:kp*kd};
+    }
+
+    function svgPath(svg, d, attrs) {
+      const path = append(svg, "path", {d, ...attrs, fill:"none"});
+      return path;
+    }
+
+    function render() {
+      const cfg = readInputs();
+      const P = cfg.P % 2 === 0 ? cfg.P : cfg.P - 1;
+      cfg.P = P;
+      const data = generateWinding(cfg.Z,P,cfg.m,cfg.layers,cfg.pitch,cfg.parallelPaths);
+      data.connection = cfg.connection;
+
+      const slotSpacing = Math.max(45, Math.min(55, 2380 / Math.max(cfg.Z,1)));
+      const width = Math.max(980, 140 + cfg.Z * slotSpacing);
+      const height = 670;
+      const margin = (width - (cfg.Z - 1) * slotSpacing) / 2;
+      const x = s => margin + s * slotSpacing;
+      const topY = 175, botY = 300;
+      const rearPeak = botY + 25 + cfg.pitch * 4;
+
+      document.getElementById("qValue").textContent = data.q.toFixed(3);
+      document.getElementById("tpValue").textContent = data.tp.toFixed(3);
+      document.getElementById("yValue").textContent = cfg.pitch;
+      document.getElementById("kpValue").textContent = data.kp.toFixed(4);
+      document.getElementById("kdValue").textContent = data.kd.toFixed(4);
+      document.getElementById("kwValue").textContent = data.kw.toFixed(4);
+      const warning = document.getElementById("warning");
+      const warningText = cfg.Z / (P * cfg.m) % 1 !== 0
+        ? "Avvolgimento a cave frazionarie: verificare la simmetria."
+        : P % cfg.parallelPaths !== 0 ? "Vie in parallelo incompatibili." : "";
+      warning.textContent = warningText;
+      warning.style.display = warningText ? "inline-block" : "none";
+
+      const svg = document.getElementById("windingSvg");
+      svg.innerHTML = "";
+      svg.setAttribute("width", width);
+      svg.setAttribute("height", height);
+      svg.setAttribute("viewBox", `${state.panX} ${state.panY} ${width/state.zoom} ${height/state.zoom}`);
+      append(svg,"rect",{x:0,y:0,width,height,fill:"#fff"});
+      const defs = append(svg,"defs");
+      const clip = append(defs,"clipPath",{id:"windingClip"});
+      append(clip,"rect",{x:x(0)-slotSpacing*.6,y:0,
+        width:(x(cfg.Z-1)-x(0))+slotSpacing*1.2,height});
+
+      append(svg,"text",{x:24,y:24,"font-size":12,"font-weight":"700",fill:"#0f172a"},
+        `Avvolgimento embricato: Z=${cfg.Z}, 2p=${P}, m=${cfg.m}, y=${cfg.pitch}, vie=${cfg.parallelPaths}`);
+
+      // Pole labels and brackets
+      for (let pole=0; pole<P; pole++) {
+        const first=pole*(cfg.Z/P), last=Math.min(cfg.Z-1,(pole+1)*(cfg.Z/P)-1);
+        const x1=x(Math.round(first)), x2=x(Math.round(last)), cx=(x1+x2)/2, y=76;
+        append(svg,"line",{x1,y1:y,x2,y2:y,stroke:"#64748b","stroke-width":1});
+        append(svg,"line",{x1,x2:x1,y1:y,y2:y+10,stroke:"#64748b","stroke-width":1});
+        append(svg,"line",{x1:x2,x2,y1:y,y2:y+10,stroke:"#64748b","stroke-width":1});
+        append(svg,"rect",{x:cx-17,y:y-20,width:34,height:20,rx:5,fill:"#334155"});
+        append(svg,"text",{x:cx,y:y-10,"text-anchor":"middle","dominant-baseline":"middle",
+          "font-size":11,"font-weight":"700",fill:"#fff"}, pole%2===0?"N":"S");
+      }
+
+      // Slot frames and exactly two active vertical sides
+      for (let s=0; s<cfg.Z; s++) {
+        const xc=x(s), topInfo=data.slotTop[s];
+        append(svg,"rect",{x:xc-13,y:topY-5,width:26,height:botY-topY+10,rx:4,
+          fill:"#f8fafc",stroke:"#cbd5e1","stroke-width":1});
+        append(svg,"text",{x:xc,y:(topY+botY)/2+4,"text-anchor":"middle",
+          "font-size":9,"font-weight":"700",fill:"#334155"}, s+1);
+
+        const phaseCoils=data.coils.filter(c=>c.topSlot===s);
+        if (phaseCoils.length) {
+          const c=phaseCoils[0], color=colors[c.phase][c.branchIdx%colors[c.phase].length];
+          append(svg,"line",{x1:xc-4,y1:topY,x2:xc-4,y2:botY,
+            stroke:color,"stroke-width":2});
+          append(svg,"text",{x:xc-20,y:topY-14,"font-size":9,"font-weight":"700",
+            fill:color,"text-anchor":"middle"}, `${c.phase}${c.polarity>0?"+":"-"}`);
+          const ay=topY+38;
+          append(svg,"line",{x1:xc-4,y1:ay-7,x2:xc-4,y2:ay+7,
+            stroke:color,"stroke-width":1.2});
+          append(svg,"text",{x:xc-4,y:ay+3,"text-anchor":"middle","font-size":10,
+            fill:color,"font-weight":"700"}, c.polarity>0?"↑":"↓");
+        }
+        if (cfg.layers===2) {
+          const botCoils=data.coils.filter(c=>c.botSlot===s);
+          if (botCoils.length) {
+            const c=botCoils[0], color=colors[c.phase][c.branchIdx%colors[c.phase].length];
+            append(svg,"line",{x1:xc+4,y1:topY,x2:xc+4,y2:botY,
+              stroke:color,"stroke-width":1.4,"stroke-dasharray":"5,3"});
+            append(svg,"text",{x:xc+10,y:botY+18,"font-size":9,"font-weight":"700",
+              fill:color,"text-anchor":"middle"}, `${c.phase}${-c.polarity>0?"+":"-"}`);
+          }
+        }
+      }
+
+      // Upper coil V-shaped overhangs with wrap-around copies and lateral clip
+      const overGroup=append(svg,"g",{"clip-path":"url(#windingClip)"});
+      for (const c of data.coils) {
+        const x1=x(c.topSlot)-4, x2=x(c.botSlot)+4;
+        const color=colors[c.phase][c.branchIdx%colors[c.phase].length];
+        const peak=topY-25-cfg.pitch*5;
+        for (const copy of [-cfg.Z*slotSpacing,0,cfg.Z*slotSpacing]) {
+          if (c.botSlot <= c.topSlot) {
+            const virtual=x1+cfg.pitch*slotSpacing+8;
+            svgPath(overGroup,`M ${x1+copy} ${topY} L ${(x1+virtual)/2+copy} ${peak} L ${virtual+copy} ${topY}`,
+              {stroke:color,"stroke-width":1.8});
+            const start=x2-cfg.pitch*slotSpacing-8;
+            svgPath(overGroup,`M ${start+copy} ${topY} L ${(start+x2)/2+copy} ${peak} L ${x2+copy} ${topY}`,
+              {stroke:color,"stroke-width":1.8});
+          } else {
+            svgPath(overGroup,`M ${x1+copy} ${topY} L ${(x1+x2)/2+copy} ${peak} L ${x2+copy} ${topY}`,
+              {stroke:color,"stroke-width":1.8});
+          }
+        }
+      }
+
+      // Rear overhang V-cusps for adjacent coils in each same-polarity block
+      if (cfg.layers===2) {
+        for (const c of data.coils) {
+          const peers=data.coils.filter(p=>p.phase===c.phase&&p.groupIdx===c.groupIdx&&p.branchIdx===c.branchIdx);
+          peers.sort((a,b)=>a.topSlot-b.topSlot);
+          const pos=peers.indexOf(c);
+          if (pos>=peers.length-1) continue;
+          const next=peers[pos+1];
+          const x1=x(c.botSlot)+4, x2=x(next.topSlot)-4;
+          const color=colors[c.phase][c.branchIdx%colors[c.phase].length];
+          for (const copy of [-cfg.Z*slotSpacing,0,cfg.Z*slotSpacing]) {
+            svgPath(overGroup,`M ${x1+copy} ${botY} L ${(x1+x2)/2+copy} ${rearPeak} L ${x2+copy} ${botY}`,
+              {stroke:color,"stroke-width":1.4,"stroke-dasharray":"5,3"});
+          }
+        }
+      }
+
+      // Inter-group and terminal segments strictly from engine output
+      for (const jumper of data.jumpers) {
+        if (jumper.kind==="inter") {
+          const x1=x(jumper.fromSlot)+(jumper.fromLayer==="top"?-4:4);
+          const x2=x(jumper.toSlot)+(jumper.toLayer==="top"?-4:4);
+          const color=colors[jumper.phase][jumper.branchIdx%colors[jumper.phase].length];
+          const y=390+jumper.branchIdx*12;
+          append(svg,"line",{x1:x1,y1:botY,x2:x1,y2:y,stroke:color,"stroke-width":1.3});
+          append(svg,"line",{x1:x1,y1:y,x2:x2,y2:y,stroke:color,"stroke-width":1.3});
+          append(svg,"line",{x1:x2,y1:y,x2:x2,y2:botY,stroke:color,"stroke-width":1.3});
+        }
+      }
+
+      const terminalY=610;
+      const phaseNames=mphases(cfg.m);
+      const leftX=phaseNames.map((_,i)=>85+i*70);
+      const rightX=phaseNames.map((_,i)=>width-85-(phaseNames.length-1-i)*70);
+
+      // branch terminals
+      for (const terminal of data.terminals) {
+        const xc=x(terminal.slot)+(terminal.layer==="top"?-4:4);
+        const color=colors[terminal.phase][terminal.branchIdx%colors[terminal.phase].length];
+        const y=470+terminal.branchIdx*14;
+        append(svg,"line",{x1:xc,y1:botY,x2:xc,y2:y,stroke:color,"stroke-width":1.5});
+        if (terminal.kind==="in") {
+          append(svg,"line",{x1:xc,y1:y,x2:xc-6,y2:y+8,stroke:color,"stroke-width":1.5});
+          append(svg,"line",{x1:xc,y1:y,x2:xc+6,y2:y+8,stroke:color,"stroke-width":1.5});
+        } else {
+          append(svg,"line",{x1:xc-12,y1:y,x2:xc+12,y2:y,stroke:color,"stroke-width":1.5});
+        }
+        const textRect=append(svg,"rect",{x:xc-30,y:y-18,width:60,height:18,fill:"#fff"});
+        append(svg,"text",{x:xc,y:y-9,"text-anchor":"middle","dominant-baseline":"middle",
+          "font-size":8,fill:"#475569","font-weight":"700"},terminal.label);
+      }
+
+      // final terminal boxes and phase buses
+      for (let i=0;i<phaseNames.length;i++) {
+        const ph=phaseNames[i], color=colors[ph][0];
+        for (const terminal of data.terminals.filter(t=>t.phase===ph)) {
+          const xc=x(terminal.slot)+(terminal.layer==="top"?-4:4);
+          const tx=terminal.kind==="in"?leftX[i]:rightX[i];
+          const ry=520+terminal.branchIdx*8+i*4;
+          append(svg,"line",{x1:xc,y1:530,x2:xc,y2:ry,stroke:color,"stroke-width":1.2});
+          append(svg,"line",{x1:xc,y1:ry,x2:tx,y2:ry,stroke:color,"stroke-width":1.2});
+          append(svg,"line",{x1:tx,y1:ry,x2:tx,y2:terminalY,stroke:color,"stroke-width":1.2});
+        }
+        append(svg,"rect",{x:leftX[i]-17,y:terminalY-11,width:34,height:22,rx:5,
+          fill:"#fff",stroke:color,"stroke-width":1.8});
+        append(svg,"text",{x:leftX[i],y:terminalY,"text-anchor":"middle",
+          "dominant-baseline":"middle","font-size":10,"font-weight":"700",fill:color},`${ph}1`);
+        append(svg,"rect",{x:rightX[i]-17,y:terminalY-11,width:34,height:22,rx:5,
+          fill:"#fff",stroke:color,"stroke-width":1.8});
+        append(svg,"text",{x:rightX[i],y:terminalY,"text-anchor":"middle",
+          "dominant-baseline":"middle","font-size":10,"font-weight":"700",fill:color},`${ph}2`);
+      }
+
+      if (cfg.m===3 && cfg.connection==="Y") {
+        const sx=width/2, sy=640;
+        append(svg,"circle",{cx:sx,cy:sy,r:7,fill:"#fff",stroke:"#475569","stroke-width":1.5});
+        append(svg,"text",{x:sx,y:sy+20,"text-anchor":"middle","font-size":9,
+          "font-weight":"700",fill:"#475569"},"CENTRO STELLA");
+        for (let i=0;i<phaseNames.length;i++) {
+          append(svg,"line",{x1:rightX[i],y1:terminalY+11,x2:rightX[i],y2:625,
+            stroke:colors[phaseNames[i]][0],"stroke-width":1.2});
+          append(svg,"line",{x1:rightX[i],y1:625,x2:sx,y2:625,
+            stroke:colors[phaseNames[i]][0],"stroke-width":1.2});
+        }
+        append(svg,"line",{x1:sx,y1:625,x2:sx,y2:sy,stroke:"#475569","stroke-width":1.5});
+      }
+      if (cfg.m===3 && cfg.connection==="D") {
+        append(svg,"text",{x:width-210,y:640,"font-size":9,"font-weight":"700",fill:"#475569"},
+          "CHIUSURA TRIANGOLO U2-V2-W2");
+      }
+
+      svg.dataset.current = JSON.stringify(data);
+      svg.dataset.width = width;
+      svg.dataset.height = height;
+      applyView();
+    }
+
+    function mphases(m) { return m===3 ? ["U","V","W"] : ["U"]; }
+
+    function applyView() {
+      const svg=document.getElementById("windingSvg");
+      const width=Number(svg.dataset.width||980), height=Number(svg.dataset.height||670);
+      svg.setAttribute("viewBox",`${state.panX} ${state.panY} ${width/state.zoom} ${height/state.zoom}`);
+    }
+
+    function downloadBlob(blob, filename) {
+      const url=URL.createObjectURL(blob), a=document.createElement("a");
+      a.href=url; a.download=filename; document.body.appendChild(a); a.click(); a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    function exportSVG() {
+      const source=document.getElementById("windingSvg").cloneNode(true);
+      source.setAttribute("xmlns",NS);
+      source.setAttribute("width",source.dataset.width);
+      source.setAttribute("height",source.dataset.height);
+      const blob=new Blob([`<?xml version="1.0" encoding="UTF-8"?>`+new XMLSerializer().serializeToString(source)],
+        {type:"image/svg+xml;charset=utf-8"});
+      downloadBlob(blob,`avvolgimento_Z${readInputs().Z}_P${readInputs().P}.svg`);
+    }
+
+    function exportPNG() {
+      const svg=document.getElementById("windingSvg").cloneNode(true);
+      svg.setAttribute("xmlns",NS);
+      svg.removeAttribute("style");
+      const source=new XMLSerializer().serializeToString(svg);
+      const blob=new Blob([source],{type:"image/svg+xml;charset=utf-8"});
+      const url=URL.createObjectURL(blob), image=new Image();
+      image.onload=()=>{
+        const scale=3, canvas=document.createElement("canvas");
+        canvas.width=Number(svg.dataset.width)*scale;
+        canvas.height=Number(svg.dataset.height)*scale;
+        const ctx=canvas.getContext("2d"); ctx.fillStyle="#fff"; ctx.fillRect(0,0,canvas.width,canvas.height);
+        ctx.drawImage(image,0,0,canvas.width,canvas.height);
+        canvas.toBlob(png=>{downloadBlob(png,`avvolgimento_Z${readInputs().Z}_P${readInputs().P}.png`);},
+          "image/png");
+        URL.revokeObjectURL(url);
+      };
+      image.src=url;
+    }
+
+    function exportCSV() {
+      const data=JSON.parse(document.getElementById("windingSvg").dataset.current);
+      let csv="Cava,Polo,Strato_Sup,Polarita_Sup,Ramo_Parallelo_Sup,Strato_Inf,Polarita_Inf,Ramo_Parallelo_Inf\n";
+      data.slotTable.forEach(row=>{
+        csv+=`${row.slot},${row.pole},${row.topPhase},${row.topPolarity>0?"+":"-"},${row.branch+1},${row.botPhase||""},${row.botPolarity>0?"+":"-"},${row.branch+1}\n`;
+      });
+      downloadBlob(new Blob([csv],{type:"text/csv;charset=utf-8"}),`tabella_cave_Z${data.Z}_P${data.P}.csv`);
+    }
+
+    function installInteractions() {
+      const slots=document.getElementById("slots"), poles=document.getElementById("poles");
+      const pitch=document.getElementById("pitch"), zoom=document.getElementById("zoom");
+      slots.addEventListener("input",()=>{
+        pitch.value=Math.round(parseInt(slots.value)/parseInt(poles.value));
+        render();
+      });
+      poles.addEventListener("input",()=>{
+        let P=parseInt(poles.value)||2; if(P%2) P-=1;
+        poles.value=P;
+        pitch.value=Math.round(parseInt(slots.value)/P);
+        updateParallelOptions(parseInt(document.getElementById("parallel").value));
+        render();
+      });
+      ["phases","layers","pitch","parallel","connection"].forEach(id=>{
+        document.getElementById(id).addEventListener("change",render);
+        document.getElementById(id).addEventListener("input",render);
+      });
+      zoom.addEventListener("input",()=>{
+        state.zoom=parseInt(zoom.value)/100;
+        applyView();
+      });
+      document.getElementById("resetBtn").addEventListener("click",()=>{
+        state.zoom=1; state.panX=0; state.panY=0; zoom.value=100; applyView();
+      });
+      document.getElementById("svgBtn").addEventListener("click",exportSVG);
+      document.getElementById("pngBtn").addEventListener("click",exportPNG);
+      document.getElementById("csvBtn").addEventListener("click",exportCSV);
+
+      const svg=document.getElementById("windingSvg");
+      svg.addEventListener("wheel",e=>{
+        e.preventDefault();
+        const next=state.zoom*(e.deltaY<0?1.12:1/1.12);
+        state.zoom=Math.max(1,Math.min(3,next));
+        zoom.value=Math.round(state.zoom*100);
+        applyView();
+      },{passive:false});
+      let dragging=false,lastX=0,lastY=0;
+      svg.addEventListener("pointerdown",e=>{dragging=true;lastX=e.clientX;lastY=e.clientY;svg.classList.add("dragging");svg.setPointerCapture(e.pointerId)});
+      svg.addEventListener("pointermove",e=>{
+        if(!dragging)return;
+        const rect=svg.getBoundingClientRect();
+        const dx=(e.clientX-lastX)*Number(svg.dataset.width||980)/rect.width/state.zoom;
+        const dy=(e.clientY-lastY)*Number(svg.dataset.height||670)/rect.height/state.zoom;
+        state.panX-=dx; state.panY-=dy; lastX=e.clientX; lastY=e.clientY; applyView();
+      });
+      svg.addEventListener("pointerup",()=>{dragging=false;svg.classList.remove("dragging")});
+    }
+
+    updateParallelOptions(2);
+    installInteractions();
+    render();
+  </script>
+</body>
+</html>
