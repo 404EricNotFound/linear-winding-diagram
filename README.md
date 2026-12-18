@@ -24,7 +24,6 @@ Changing the slot or pole count resets the coil pitch to the nearest integer to 
 
 - Use the zoom slider to scale the winding inside the fixed diagram viewport.
 - Scroll the viewport or drag inside it to pan around a zoomed diagram.
-- Pole markers show alternating `N` and `S` poles. Slot numbers are centered in the active slot band.
 - Upper and lower conductor sides use solid and dashed lines, respectively. Uppercase and lowercase phase letters indicate opposite polarities.
 - Coil heads, series bridges, parallel branches, and branch terminals are drawn in phase and branch colors. Connections crossing the developed diagram edge wrap around and reappear at the opposite side.
 
